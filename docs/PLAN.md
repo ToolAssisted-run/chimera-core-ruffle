@@ -316,6 +316,10 @@ fast as the machine will go. Every core that can tell the difference is told,
 through `SetRenderingEnabled`, and this one exported none - so it drew, read the
 picture back off the GPU and converted it, for frames that were thrown away.
 
+(Since 2026-12-11 the readback runs on every frame too, and only the copy
+into the picture is skipped: see "2026-12-11: the picture is read back on
+every frame" at the end.)
+
 **What is skipped is the READBACK and nothing else.** `Player::render` still
 runs, because it is not only drawing: it broadcasts `Event.RENDER` to the
 display list, updates the bitmap caches and sweeps the font caches, and all of
@@ -1293,4 +1297,113 @@ new fonts leg 5/5, of which the core from before this change fails 2),
 Chimera's package contract tests 24/24, and a test movie with Chinese text in `_sans`, in "SimSun" and in
 a font nobody has, drawn through chimera-run with Windows' simsun.ttc in the
 project: all three show the letters, and none without the font.
+
+## 2026-12-11: the picture is read back on every frame (owner, 2026-12-11)
+
+Decision (owner, 2026-12-11): the core always draws. All the drawing work,
+the readback off the GL target included, runs on every frame, also one
+nobody looks at; a frame not looked at skips only the copy into the picture
+handed out.
+
+**Why.** Chimera's Turbo seek runs frames with `SetRenderingEnabled(0)` and
+stores savestates on the way, and TAStudio's state history compares them with
+states stored after the same frames drawn. `chimera-run --check-turbo-states`
+plays a movie both ways and compares the bytes. Until now the readback ran
+only on drawn frames. It allocates on the guest's heap and makes GL calls into
+the Mesa inside the core, so a run with frames not read back had its heap laid
+out differently from one that read them back. On a 240-frame movie of
+`tests/make-shapes-swf.py`, software renderer, the states at frames 100, 200
+and 239 differed by 766,847, 677,226 and 753,033 bytes in 5,758 to 7,628
+places, nearly all of them in the allocator (`mal`, `end.0`) and the pages of
+the heap; the published package (61d5d58) gave the same. Ruffle can depend on
+where its objects are (maps keyed by address), so this could even have made a
+movie play differently after a seek, not only store other bytes (not seen).
+The picture handed out (`Machine::video`, a heap `Vec`) and the drawing switch
+(`Machine::rendering`) were in the state too.
+
+The other way, declaring `video.drawEveryFrame` in `waterbox.config` so that
+Chimera never turns drawing off, also passes the check (a test with the
+published package, at about 5% more time on llvmpipe). It was not chosen: it
+keeps the picture in every state and does the RGBA to BGRA copy on every
+frame of a seek, where the change in the core does neither.
+
+**What changed** (`waterbox/guest/src/lib.rs`):
+
+- `FrameAdvance` reads the frame back on every frame and works out the
+  picture's size from it on every frame.
+- The picture is a static buffer in the guest's invisible section (in no
+  savestate), as big as the largest stage the package declares (1920x1080);
+  only a drawn frame copies into it. The drawing switch
+  (`picture::NOT_DRAWN`) is an invisible static too. A bigger stage gets its
+  buffer from the heap, on whichever frame first needs it, so only that movie's
+  states hold its picture. (miniBox's `alloc_invisible` was tried first: it
+  prints to stdout, and every trace test of the gate failed.) `core.wbx` is
+  8.3 MB bigger, the package 11 KB.
+- The id of the host GL context the renderer was built on (`GL_CONTEXT`,
+  until now `Machine::gl_context`) is an invisible static (Chimera's GPU
+  bridge decision, owner 2026-12-11). Chimera gives the core a new context
+  with a new id after every load, so every state stored after a load held a
+  different id. Out of the state, after a load in the same process it still
+  holds the old id, and in a fresh process 0 with `StateLoaded` set: the
+  renderer is rebuilt either way.
+- `tests/run-frontend.sh` runs the check (`engine:turbo-states`).
+
+**Measured** (jaffanator01, shared; `chimera-run`, 1200 frames of a
+1200-frame shapes movie at 200x200, three runs each, before and after taken
+one after the other; the load moved the times a lot, so each block gives its
+load average):
+
+| | before | after |
+|---|---|---|
+| software, Turbo (no frame drawn), load 90 to 120 | 6.27, 6.27, 6.43 s | 7.27, 7.31, 7.31 s |
+| software, every frame drawn, load 90 to 120 | 7.19, 7.22, 7.30 s | 7.27, 7.42, 7.32 s |
+| software, Turbo, load 400 (the final build) | 13.97, 14.01, 14.39 s | 15.75, 15.38, 15.74 s |
+| software, every frame drawn, load 400 | 15.64, 15.75, 16.81 s | 16.06, 16.52, 16.35 s |
+| opengl-hw on llvmpipe (`--gpu`), Turbo, load 400 | 16.79, 18.85, 17.47 s | 19.33, 19.96, 18.05 s |
+| opengl-hw on llvmpipe, every frame drawn, load 400 | 19.60, 17.79, 18.96 s | 18.45, 18.87, 19.24 s |
+| the check on software, frames 100, 200, 239 | differs at all three | the same at all three |
+| a savestate at frame 1199, software, drawn | 24,974,820 bytes | 24,806,838 bytes |
+
+About 5 of the seconds at the lower load are starting the core. A Turbo
+seek now costs what play costs: on software about 0.8 ms more a frame at the
+lower load, the readback. On the GPU bridge the readback was measured at
+1.5 ms a frame on a GTX 1060 (2026-09-11 above); no real card was used now.
+The check takes about 8 to 15 s (four runs of 239 frames).
+
+**On opengl-hw (`--gpu`, llvmpipe, no real card) the check still differs**,
+after this change and with Chimera 99aae0d5 (the GPU bridge gives the same
+GL names after every load): 3 to 9 bytes in 2 to 5 places on the heap, no
+symbol. Before this change it differed by about 662 KB, as on software, and
+by the context id (`Machine::gl_context`). What is left is not the Turbo
+seek: two runs that both draw every frame, in two processes, differ the same
+way, by 21 bytes in 5 values. Each value is about 3e10 and moves between
+runs; they look like a host clock in nanoseconds (about 30 s) that some GL
+call answers through the bridge, but the call was not found. The check line
+in `tests/run-frontend.sh` is therefore on the software renderer only.
+
+**A load still rebuilds the renderer** on opengl-hw (`--gpu`, llvmpipe): a
+straight run of 240 frames, a run with a state history and one rewind to
+frame 150, and a fresh process loading the straight run's state of frame
+150 end on the same picture at frame 239; the rewind and the fresh process
+each rebuilt the renderer once. The `Heap` domain at the end differs by
+about 960 bytes after a rebuild, the same as with the package from before
+this change (961 and 964). `engine:rebuild-at-zero` and
+`engine:rebuild-frees` (a load before every one of 240 frames, 240
+rebuilds) pass.
+
+**Broken on purpose.** With the buffer and the switch put back in ordinary
+memory, the check fails at all three frames and names them:
+161,649 bytes in `picture::STAGE` and `picture::NOT_DRAWN`.
+
+**Tested:** `tests/run-frontend.sh` 8 of 8, `engine:turbo-states` included (with
+the package from before this change: 7 of 8, `engine:turbo-states` failing);
+Chimera's `test-packages`: 29 passed, 0 failed; `waterbox/run-gate.sh`:
+every test passes but one, navigator 91 of 92: `avm2/audio_computespectrum`
+ran past the gate's 60-second limit on the loaded machine (load average
+400). Run alone it gives upstream's trace, in 70.0 s with this change and
+68.9 s with the core from before it.
+
+**Not proved.** The check was run on the `software` renderer only; on
+`opengl-hw` the picture comes from a GPU outside the sandbox. Windows and
+macOS were not run, and no real Flash game was played, only the test movies.
 

@@ -441,6 +441,11 @@ it first if it is missing. Its legs:
 - `engine:rebuild-at-zero` - a state load makes the core rebuild its GL
   backend, at frame 0 and at frame 2. SKIP without `chimera-run`, or when the
   machine gives the bridge no GL context.
+- `engine:turbo-states` - Chimera's turbo states check
+  (`chimera-run --check-turbo-states`) on a movie made by
+  `tests/make-shapes-swf.py`, on the `software` renderer: the savestates at
+  frames 100, 200 and 239 are the same bytes whether the frames before them
+  were drawn or not, as a Turbo seek runs them. SKIP without `chimera-run`.
 
 Its work directory is `tests/work/`.
 

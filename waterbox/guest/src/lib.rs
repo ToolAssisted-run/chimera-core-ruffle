@@ -265,28 +265,33 @@ struct Machine {
     /// The navigator's load futures, drained each frame after the movie runs -
     /// where ruffle's own runner drains its executor.
     tasks: Tasks,
-    /// This frame's picture, BGRA, read back out of the offscreen GL target.
-    /// GetVideoBgra hands out a pointer into it, so it must not move during
-    /// the host's read.
-    video: Vec<u8>,
+    /// The size of the picture, worked out from the readback on every frame,
+    /// drawn or not. The picture itself and the drawing switch are in no
+    /// savestate: see `picture` below.
     video_w: u32,
     video_h: u32,
-    /// Whether the frontend is going to look at the frame (SetRenderingEnabled).
-    /// Output only: it gates the readback and nothing the machine can observe.
-    rendering: bool,
     /// The host frame rate, as a ratio the engine can clock from: the rate of
     /// the NEXT frame, since the engine asks after each one.
     vsync_num: i32,
     vsync_den: i32,
-    /// The host GL context the renderer's objects were built against. wgpu owns
-    /// those objects opaquely as names a particular context handed out, and a
-    /// whole-machine savestate carries the names into a session where that
-    /// context is gone (a fresh process gets a new one). This id, restored with
-    /// the rest of guest memory, is what lets FrameAdvance notice: a mismatch
-    /// with the live context means rebuild the backend before drawing. Zero
-    /// means the bridge cannot tell (no GPU), so nothing ever moves.
-    gl_context: u64,
 }
+
+/// The host GL context the renderer's objects were built against. wgpu owns
+/// those objects opaquely as names a particular context handed out, and a
+/// whole-machine savestate carries the names into a session where that context
+/// is gone (a fresh process gets a new one). A mismatch with the live context
+/// means rebuild the backend before drawing. Zero means the bridge cannot tell
+/// (no GPU), so nothing ever moves.
+///
+/// In no savestate (the invisible section) since 2026-12-12. Chimera mints a
+/// new context id on every load, so a state holding it was different after each
+/// load of the same state, and Chimera's turbo states check, which compares
+/// states stored after two loads, could not pass on the GPU renderer (Chimera,
+/// owner 2026-12-11). Out of the state, after a load it still holds the id from
+/// before the load, which is not the new one, in this process; in a fresh
+/// process it holds 0 with STATE_LOADED set. The renderer is rebuilt either way.
+#[link_section = ".ldata.invis"]
+static mut GL_CONTEXT: u64 = 0;
 
 // One machine per sandbox, driven by one thread (vsched runs guest threads one
 // at a time), so a static is the honest representation.
@@ -294,7 +299,7 @@ static mut MACHINE: Option<Machine> = None;
 
 /// ZERO MEANT TWO THINGS, AND ONE OF THEM WAS A LIE (chimera issue 126).
 ///
-/// `Machine::gl_context` starts at 0 - Init builds the backend against the live
+/// `GL_CONTEXT` starts at 0 - Init builds the backend against the live
 /// context and never records which one - and is first written at the bottom of
 /// `FrameAdvance`, below the rebuild test. So there is one state in every
 /// session that carries 0 while the backend's GL objects already exist: the
@@ -610,10 +615,8 @@ pub extern "C" fn Init() -> i32 {
                 buttons: [0; BUTTON_COUNT], prev_buttons: [0; BUTTON_COUNT],
                 mouse: (0, 0), prev_mouse: (0, 0), live_pointer: false, text_input: true,
                 audio_f32, audio_i16: Vec::new(), tasks,
-                video: Vec::new(), video_w: vw.max(1), video_h: vh.max(1),
-                rendering: true,
+                video_w: vw.max(1), video_h: vh.max(1),
                 vsync_num, vsync_den,
-                gl_context: 0,
             });
     }
     1
@@ -661,16 +664,17 @@ pub extern "C" fn FrameAdvance(_input: u64) {
         // and swap it in, then bump the render epoch so ruffle_core's own
         // GPU-handle caches re-register from the display list and library rather
         // than draw with the dangling handles they still hold. When the context
-        // is stable - every ordinary frame, and a state reloaded in the same
-        // process - live equals the saved id and this does nothing, so the
-        // machine stays exactly what it was. Zero is "cannot tell" (no bridge),
+        // is stable - every ordinary frame - live equals the id kept in
+        // GL_CONTEXT and this does nothing, so the machine stays exactly what
+        // it was. Zero is "cannot tell" (no bridge),
         // and never triggers a rebuild.
         let live = renderer::context_id();
         // Taken and cleared whatever the ids say: it has been read into this
         // decision, and a flag left standing would rebuild at some later context
         // change for a load that is long past.
         let after_load = core::mem::replace(&mut *core::ptr::addr_of_mut!(STATE_LOADED), false);
-        if live != 0 && live != m.gl_context && (m.gl_context != 0 || after_load) {
+        let built_on = *core::ptr::addr_of!(GL_CONTEXT);
+        if live != 0 && live != built_on && (built_on != 0 || after_load) {
             // Every GL name the old backend made becomes stale here. Dropping a
             // handle deletes its objects by name, and a context's names are
             // handed out again: in a new process from 1, and after a rewind the
@@ -688,7 +692,7 @@ pub extern "C" fn FrameAdvance(_input: u64) {
             // it did - a rebuild is otherwise just a frame that cost more.
             eprintln!(
                 "ruffle: GL objects came from context {}, now {}; rebuilding",
-                m.gl_context, live
+                built_on, live
             );
             renderer::new_gl_generation();
             p.set_renderer(Box::new(ruffle_render::backend::null::NullRenderer::new(
@@ -721,14 +725,14 @@ pub extern "C" fn FrameAdvance(_input: u64) {
                     ruffle_render::bump_render_epoch();
                     eprintln!(
                         "ruffle: host GL context changed ({} -> {}); rebuilt the renderer",
-                        m.gl_context, live
+                        built_on, live
                     );
                 }
                 Err(e) => eprintln!("ruffle: could not rebuild the renderer after a context change: {e}"),
             }
         }
         if live != 0 {
-            m.gl_context = live;
+            *core::ptr::addr_of_mut!(GL_CONTEXT) = live;
         }
         // The clock moves one frame's worth, every frame: the sandbox has no
         // wall clock (it answers clock_gettime with a constant, so a movie
@@ -822,23 +826,26 @@ pub extern "C" fn FrameAdvance(_input: u64) {
         // Read the frame back out of the offscreen target. ruffle's own image
         // tests capture exactly here, through the same downcast.
         //
-        // Not when nobody is looking: see SetRenderingEnabled. This is the one
-        // part of the frame that is pure output, so it is the one part that can
-        // be left out without changing the machine.
-        if m.rendering {
-          if let Some(rb) = (p.renderer_mut() as &mut dyn std::any::Any).downcast_mut::<GuestRenderer>() {
+        // On every frame, also one nobody looks at (owner, 2026-12-11): the
+        // readback allocates on the guest's heap and makes GL calls, so a
+        // frame read back leaves the heap and the GL driver's memory laid out
+        // differently from one that is not, and a savestate stored during a
+        // Turbo seek would not be the bytes of one stored while playing. Only
+        // the copy into the picture handed out is skipped: see
+        // SetRenderingEnabled.
+        if let Some(rb) = (p.renderer_mut() as &mut dyn std::any::Any).downcast_mut::<GuestRenderer>() {
             if let Some(img) = rb.capture_frame() {
                 m.video_w = img.width();
                 m.video_h = img.height();
                 let src = img.as_raw();
-                m.video.clear();
-                m.video.reserve(src.len());
-                // ruffle gives RGBA; every chimera host reads BGRA
-                for px in src.chunks_exact(4) {
-                    m.video.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                let out = picture::buffer(src.len());
+                if picture::drawn() {
+                    // ruffle gives RGBA; every chimera host reads BGRA
+                    for (o, px) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                        o.copy_from_slice(&[px[2], px[1], px[0], px[3]]);
+                    }
                 }
             }
-          }
         }
         drop(p);
         m.frames += 1;
@@ -1388,38 +1395,82 @@ pub extern "C" fn GetVariableListCost() -> i64 { variables::last_cost() as i64 }
 #[no_mangle]
 pub extern "C" fn GetAllocationCount() -> i64 { variables::allocations() as i64 }
 
-/// The frame's picture, BGRA, as the chimera video contract wants it: a pointer
-/// into guest memory the host reads GetVideoWidth x GetVideoHeight pixels from.
-/// The host's GL callback, handed over before Init. Without it there is no
-/// renderer and Init refuses, rather than running blind: a core that quietly
-/// produced no picture would still pass a trace gate and be useless for a TAS.
+/// The picture handed out and the drawing switch, kept where no savestate
+/// holds them (the guest's invisible section).
+///
+/// Chimera's Turbo seek runs frames with SetRenderingEnabled(0) and stores
+/// savestates on the way, and those must be the same bytes as states stored
+/// after the same frames drawn (`chimera-run --check-turbo-states`). The
+/// picture is pure output: every drawn frame writes all of it again and
+/// nothing in the machine reads it. So it is left out of the state, and so is
+/// the switch, which is the frontend's and not the movie's.
+///
+/// The buffer is a static of the largest stage the package declares
+/// (`waterbox.config`, video: 1920x1080), in the invisible section, so it costs
+/// no allocation and makes no output (miniBox's `alloc_invisible` prints to
+/// stdout, which the gate's traces are compared on). A bigger stage gets its
+/// buffer from the heap instead, made on whichever frame first needs it, drawn
+/// or not, so the heap is the same in both runs: that movie still plays, and
+/// only its states hold its picture.
+mod picture {
+    const CAPACITY: usize = 1920 * 1080 * 4;
+    #[link_section = ".ldata.invis"]
+    static mut STAGE: [u8; CAPACITY] = [0; CAPACITY];
+    /// A stage bigger than CAPACITY: ordinary memory, as the heap block is.
+    static mut HEAP: *mut u8 = core::ptr::null_mut();
+    static mut HEAP_LEN: usize = 0;
+    /// Zero, the drawn state, is what a new process starts with.
+    #[link_section = ".ldata.invis"]
+    static mut NOT_DRAWN: bool = false;
+
+    /// The buffer, `len` bytes.
+    pub fn buffer(len: usize) -> &'static mut [u8] {
+        unsafe {
+            if len <= CAPACITY && *core::ptr::addr_of!(HEAP_LEN) == 0 {
+                return core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(STAGE) as *mut u8, len);
+            }
+            if *core::ptr::addr_of!(HEAP_LEN) < len {
+                *core::ptr::addr_of_mut!(HEAP) = Box::leak(vec![0u8; len].into_boxed_slice()).as_mut_ptr();
+                *core::ptr::addr_of_mut!(HEAP_LEN) = len;
+            }
+            core::slice::from_raw_parts_mut(*core::ptr::addr_of!(HEAP), len)
+        }
+    }
+    pub fn ptr() -> *const u8 {
+        unsafe {
+            if *core::ptr::addr_of!(HEAP_LEN) == 0 { core::ptr::addr_of!(STAGE) as *const u8 } else { *core::ptr::addr_of!(HEAP) }
+        }
+    }
+    pub fn drawn() -> bool { unsafe { !*core::ptr::addr_of!(NOT_DRAWN) } }
+    pub fn set_drawn(on: bool) { unsafe { *core::ptr::addr_of_mut!(NOT_DRAWN) = !on } }
+}
+
 /// Whether the frontend is going to LOOK at the next frame.
 ///
 /// A seek replays hundreds of frames nobody sees, and a turbo run replays them
-/// as fast as the machine will go. Every core that can tell the difference is
-/// told, and until now this one could not: it drew, read the picture back off
-/// the GPU and converted it, for frames that were thrown away.
+/// as fast as the machine will go.
 ///
-/// What is skipped is the READBACK and nothing else. `Player::render` still
-/// runs, because it is not only drawing: it broadcasts `Event.RENDER` to the
-/// display list, updates bitmap caches and sweeps the font caches, and all of
-/// that is machine state a movie depends on. Skipping it would be a desync
-/// rather than an optimisation. The readback is pure output - a whole-frame
-/// copy off the GPU, which blocks until the GPU has finished, and then a
-/// per-pixel RGBA to BGRA pass - so leaving it out changes nothing the machine
-/// can observe.
+/// What is skipped is the copy into the picture handed out (a per-pixel RGBA
+/// to BGRA pass) and nothing else. `Player::render` still runs, because it is
+/// not only drawing: it broadcasts `Event.RENDER` to the display list, updates
+/// bitmap caches and sweeps the font caches, and all of that is machine state
+/// a movie depends on. The readback off the GL target runs too (owner,
+/// 2026-12-11): until then it was skipped as well, and the heap allocation and
+/// the GL calls it makes left the machine's memory laid out differently, about
+/// 750 KB of a savestate at frame 239 of a test movie, which a movie whose
+/// objects are keyed by their addresses could even play differently.
 ///
-/// The buffer keeps whatever was last drawn into it, so a frontend that asks
-/// for the picture anyway gets the last real one rather than garbage.
+/// The picture keeps whatever was last drawn into it, so a frontend that asks
+/// for it anyway gets the last real one rather than garbage. It and this switch
+/// are in no savestate: see `picture` above.
 #[no_mangle]
 pub extern "C" fn SetRenderingEnabled(on: i32) {
-    unsafe {
-        if let Some(m) = &mut *core::ptr::addr_of_mut!(MACHINE) {
-            m.rendering = on != 0;
-        }
-    }
+    picture::set_drawn(on != 0);
 }
 
+/// The host's GL callback, handed over before Init. Without it there is no
+/// renderer and Init refuses, rather than running blind: a core that quietly
+/// produced no picture would still pass a trace gate and be useless for a TAS.
 #[no_mangle]
 pub extern "C" fn SetGpuBridge(addr: u64) {
     renderer::set_bridge(addr);
@@ -1446,11 +1497,13 @@ pub extern "C" fn BenchGlCrossings(count: u64) -> u64 {
     sum
 }
 
+/// The frame's picture, BGRA, as the chimera video contract wants it: a pointer
+/// into guest memory the host reads GetVideoWidth x GetVideoHeight pixels from.
 #[no_mangle]
 pub extern "C" fn GetVideoBgra() -> *const u8 {
     unsafe {
         match &*core::ptr::addr_of!(MACHINE) {
-            Some(m) => m.video.as_ptr(),
+            Some(_) => picture::ptr(),
             None => core::ptr::null(),
         }
     }

@@ -308,6 +308,37 @@ else
 	fi
 fi
 
+# --- a state stored during a Turbo seek is the one stored while playing ---
+#
+# Chimera's check (chimera-run --check-turbo-states): the movie is played once
+# drawing every frame and once drawing none, as a Turbo seek runs it, and the
+# savestates at the frames given must be the same bytes. The shapes movie
+# changes its picture on every frame; the software renderer is the one whose
+# GL memory is inside the state. Until 2026-12-11 the readback ran only on
+# drawn frames and about 750 KB of memory differed at frame 239.
+if [ ! -x "$crun" ]; then
+	report "engine:turbo-states" SKIP "chimera-run not built"
+elif [ ! -f "$package" ]; then
+	report "engine:turbo-states" SKIP "no package"
+else
+	ts="$work/turbo-states"
+	mkdir -p "$ts"
+	python3 "$here/make-shapes-swf.py" "$ts/shapes.swf" 240
+	python3 -c 'import json, sys
+c = json.load(open(sys.argv[1]))["input"]
+e = "|" + ("%5d," % 0) * len(c["axes"]) + "." * len(c["buttons"]) + "|"
+open(sys.argv[2], "w").write((e + "\n") * 240)' "$root/waterbox/waterbox.config" "$ts/movie.txt"
+	( cd "$chimera_root" && CRUN_TIMEOUT=900 crun_game "$package" "$ts/shapes.swf" "$ts/movie.txt" \
+		--settings '{"renderer":"software"}' --check-turbo-states 100,200,239 ) > "$ts/check.log" 2>&1
+	rc=$?
+	same=$(grep -c "^turbo-states frame [0-9]*: the same" "$ts/check.log")
+	if [ $rc -eq 0 ] && [ "$same" -eq 3 ]; then
+		report "engine:turbo-states" PASS "frames 100, 200 and 239 of the shapes movie: the same state drawn and not drawn"
+	else
+		report "engine:turbo-states" FAIL "exit $rc: $(grep -m1 -a "differs\|error" "$ts/check.log" | cut -c1-160) (see $ts/check.log)"
+	fi
+fi
+
 # --- a movie that needs more memory than the core used to have ---
 #
 # Corporate Climber stopped at frame 55836 (2026-10-23) on plain playback,
