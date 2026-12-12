@@ -446,6 +446,9 @@ it first if it is missing. Its legs:
   `tests/make-shapes-swf.py`, on the `software` renderer: the savestates at
   frames 100, 200 and 239 are the same bytes whether the frames before them
   were drawn or not, as a Turbo seek runs them. SKIP without `chimera-run`.
+- `engine:turbo-states-gpu` - the same check on the `opengl-hw` renderer,
+  with `--gpu` (Mesa's llvmpipe on a machine with no graphics card). SKIP
+  without `chimera-run`, or when the machine gives the bridge no GL context.
 
 Its work directory is `tests/work/`.
 

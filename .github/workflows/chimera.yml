@@ -188,9 +188,13 @@ jobs:
           submodules: recursive
 
       - name: Install build dependencies
+        # libegl-mesa0 and libgl1-mesa-dri: Mesa's software OpenGL (llvmpipe),
+        # for the tests that run chimera-run with --gpu, the turbo states
+        # check on opengl-hw among them.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends meson ninja-build build-essential cmake pkg-config python3 bison flex python3-mako python3-packaging default-jdk libgl1-mesa-dev libx11-dev libxext-dev libasound2-dev
+          sudo apt-get install -y --no-install-recommends meson ninja-build build-essential cmake pkg-config python3 bison flex python3-mako python3-packaging default-jdk libgl1-mesa-dev libx11-dev libxext-dev libasound2-dev \
+            libegl-mesa0 libgl1-mesa-dri
 
       - name: Rust (stable for the reference, nightly for the guest target)
         run: |

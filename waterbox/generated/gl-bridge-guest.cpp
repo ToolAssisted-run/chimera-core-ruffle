@@ -53,10 +53,10 @@ static void *chimera_gl_shadow_new(uint64_t size)
 /* The highest name of each kind the driver has handed this guest
  * (GL_OP_NAME_MARKS): guest memory, so every state holds it, and the host
  * reads it after a load to keep those numbers from new objects. */
-static struct ChimeraGlNameMarks g_name_marks = { CHIMERA_GL_NAME_MARKS_MAGIC, CHIMERA_GL_NAME_KINDS, { 0 } };
+static struct ChimeraGlNameMarks g_name_marks = { CHIMERA_GL_NAME_MARKS_MAGIC, CHIMERA_GL_NAME_MARKS_KEPT, { 0 } };
 static void chimera_gl_mark(unsigned kind, const GLuint *names, GLsizei n)
 {
-	if (names == nullptr || kind >= CHIMERA_GL_NAME_KINDS) return;
+	if (names == nullptr || kind >= CHIMERA_GL_NAME_MARKS_KEPT) return;
 	for (GLsizei i = 0; i < n; i++)
 		if (names[i] > g_name_marks.high[kind]) g_name_marks.high[kind] = names[i];
 }
@@ -816,7 +816,10 @@ static GLsync GLAD_API_PTR w_glFenceSync(GLenum condition, GLbitfield flags)
 	struct ChimeraGlArgs_glFenceSync chimera_a;
 	chimera_a.condition = condition;
 	chimera_a.flags = flags;
-	return (GLsync)g_bridge(CHIMERA_GL_OP_glFenceSync, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	const uint64_t chimera_r = (uint64_t)g_bridge(CHIMERA_GL_OP_glFenceSync, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	const GLuint chimera_gen = (GLuint)(chimera_r >> 32);
+	chimera_gl_mark(CHIMERA_GL_NAME_SYNC, &chimera_gen, 1);
+	return (GLsync)(uintptr_t)chimera_r;
 }
 
 static void GLAD_API_PTR w_glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length)

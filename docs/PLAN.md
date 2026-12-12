@@ -1380,6 +1380,9 @@ way, by 21 bytes in 5 values. Each value is about 3e10 and moves between
 runs; they look like a host clock in nanoseconds (about 30 s) that some GL
 call answers through the bridge, but the call was not found. The check line
 in `tests/run-frontend.sh` is therefore on the software renderer only.
+(They were not a clock but the names of GL fences, and the check passes on
+opengl-hw since 2026-12-12: see "2026-12-12: the turbo states check passes on
+the GPU" at the end.)
 
 **A load still rebuilds the renderer** on opengl-hw (`--gpu`, llvmpipe): a
 straight run of 240 frames, a run with a state history and one rewind to
@@ -1407,3 +1410,66 @@ ran past the gate's 60-second limit on the loaded machine (load average
 `opengl-hw` the picture comes from a GPU outside the sandbox. Windows and
 macOS were not run, and no real Flash game was played, only the test movies.
 
+## 2026-12-12: the turbo states check passes on the GPU
+
+The bytes that still differed on `opengl-hw` (`--gpu`) after the change
+above were not a clock. They were the names of GL fences. Chimera's GPU
+bridge names a fence `generation << 32 | slot + 1`, and it counted the
+generations from a number taken from the process; Ruffle's renderer keeps
+fence names in its memory, so every state held numbers that depended on the
+process that stored it. Since Chimera 414da0c9 (miniBox 133ea2c6; Chimera's
+docs/gpu-bridge.md, "What the bridge writes into a state is the machine's
+own") the guest half of the bridge keeps the highest generation it was
+handed among its name marks (`CHIMERA_GL_NAME_SYNC`), and the bridge counts
+from 0 in a new session and from that mark after a load. A core gets this
+only when its generated GL files are made again, and this core keeps them in
+the repository (`waterbox/generated`).
+
+**What changed:**
+
+- `waterbox/generated/gl-bridge-guest.cpp` and `gl-bridge-ops.h` were made
+  again with miniBox 133ea2c6's `source/gl/gen-gl-bridge.py` (the command in
+  AGENTS.md). The guest keeps 13 name marks instead of 12, and its
+  `glFenceSync` raises the fence mark. `gl-bridge-host.inc` came out the
+  same. The length of miniBox's list of GL functions that the guest is built
+  against went from 752 to 1275 (miniBox added the compatibility profile's
+  functions on 2026-12-08). A guest built against a longer list than the
+  Chimera running it does not use the bridge (miniBox's
+  `source/gl/README.md`, "How a mismatch is caught"), so this package draws
+  on the GPU only in a Chimera built since then. That was not tried.
+- `tests/run-frontend.sh` has a new test, `engine:turbo-states-gpu`: the same
+  check as `engine:turbo-states`, on `opengl-hw` with `--gpu`, at frames 100,
+  200 and 239 of the shapes movie. It says SKIP when the machine gives the
+  bridge no GL context.
+- The workflow's frontend job installs Mesa's software OpenGL by name
+  (`libegl-mesa0`, `libgl1-mesa-dri`), for the tests that run with `--gpu`.
+
+**Measured** on jaffanator01 in the build container, Chimera 414da0c9,
+llvmpipe from Mesa 25.2.8 (no real card), the 240-frame shapes movie on
+`opengl-hw`, the package built from 8367776 with the files as they were
+(before) and with the files made again (after), both against the same
+miniBox:
+
+| | before | after |
+|---|---|---|
+| `--gpu --check-turbo-states 100,200,239` | differs: 9, 3 and 3 bytes in 5, 2 and 2 places | the same at all three (13,272,504 bytes) |
+| two straight runs in two processes, every frame drawn: bytes that differ in the states at frames 100 and 200 | 21 and 8 | 0 and 0 |
+| a straight run against one with a state history (no load): `Heap` fingerprints at the end | 8 bytes differ | the same |
+| a rewind to frame 150, and a fresh process loading the straight run's state of frame 150: the picture at frame 239 | the straight run's | the straight run's |
+| the same two: `Heap` fingerprints at the end, against the straight run | 964 and 961 bytes differ | 956 and 959 bytes differ |
+
+The `Heap` difference after a load is the renderer built again (one rebuild
+each, as before). The check takes 10.6 to 12.5 s (four runs of 239 frames).
+
+**Tested:** `tests/run-frontend.sh` 9 of 9 (with the package from before: 8
+of 9, `engine:turbo-states-gpu` failing at frame 100 with 9 bytes in 5
+places); Chimera's `test-packages`: 29 passed, 0 failed;
+`waterbox/run-gate.sh`: every test passes (trace 120 of 120, image 394 of
+394 with `opengl-hw` 197 of 197, state 30 of 30, navigator 92 of 92, and the
+rest), in 7,678 s on a busy machine. The renderer's log shows no error in
+any of the checks, and in each check run it was built again after each of
+the three loads.
+
+**Not proved.** No real card: llvmpipe only. Windows, macOS and aarch64 were
+not run. No real Flash game, only the test movies. A Chimera older than
+2026-12-08 was not tried with this package.

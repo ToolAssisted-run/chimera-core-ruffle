@@ -316,10 +316,18 @@ fi
 # changes its picture on every frame; the software renderer is the one whose
 # GL memory is inside the state. Until 2026-12-11 the readback ran only on
 # drawn frames and about 750 KB of memory differed at frame 239.
+#
+# engine:turbo-states-gpu is the same check on opengl-hw with --gpu (llvmpipe
+# on a machine with no card). Until 2026-12-12 it differed there by 3 to 9
+# bytes: the names of the GL fences Ruffle keeps, which Chimera's GPU bridge
+# numbered from a count its process kept. Since miniBox 133ea2c6 the guest
+# keeps a mark the bridge counts from (waterbox/generated, made again).
 if [ ! -x "$crun" ]; then
 	report "engine:turbo-states" SKIP "chimera-run not built"
+	report "engine:turbo-states-gpu" SKIP "chimera-run not built"
 elif [ ! -f "$package" ]; then
 	report "engine:turbo-states" SKIP "no package"
+	report "engine:turbo-states-gpu" SKIP "no package"
 else
 	ts="$work/turbo-states"
 	mkdir -p "$ts"
@@ -336,6 +344,17 @@ open(sys.argv[2], "w").write((e + "\n") * 240)' "$root/waterbox/waterbox.config"
 		report "engine:turbo-states" PASS "frames 100, 200 and 239 of the shapes movie: the same state drawn and not drawn"
 	else
 		report "engine:turbo-states" FAIL "exit $rc: $(grep -m1 -a "differs\|error" "$ts/check.log" | cut -c1-160) (see $ts/check.log)"
+	fi
+	( cd "$chimera_root" && CRUN_TIMEOUT=900 crun_game "$package" "$ts/shapes.swf" "$ts/movie.txt" \
+		--settings '{"renderer":"opengl-hw"}' --gpu --check-turbo-states 100,200,239 ) > "$ts/gpu.log" 2>&1
+	rc=$?
+	same=$(grep -c "^turbo-states frame [0-9]*: the same" "$ts/gpu.log")
+	if grep -q "^chimera gl: no context" "$ts/gpu.log"; then
+		report "engine:turbo-states-gpu" SKIP "this machine gives the bridge no GL context"
+	elif [ $rc -eq 0 ] && [ "$same" -eq 3 ]; then
+		report "engine:turbo-states-gpu" PASS "frames 100, 200 and 239 of the shapes movie on opengl-hw: the same state drawn and not drawn"
+	else
+		report "engine:turbo-states-gpu" FAIL "exit $rc: $(grep -m1 -a "differs\|error" "$ts/gpu.log" | cut -c1-160) (see $ts/gpu.log)"
 	fi
 fi
 
