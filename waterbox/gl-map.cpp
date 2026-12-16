@@ -542,13 +542,16 @@ static void GLAD_API_PTR chimera_glDeleteProgram(GLuint name)
 static void GLAD_API_PTR chimera_glDeleteShader(GLuint name)
 {
 	auto real = (void (GLAD_API_PTR *)(GLuint))chimera_gl_lookup("glDeleteShader");
-	auto is = (GLboolean (GLAD_API_PTR *)(GLuint))chimera_gl_lookup("glIsShader");
+	auto isShader = (GLboolean (GLAD_API_PTR *)(GLuint))chimera_gl_lookup("glIsShader");
+	auto isProgram = (GLboolean (GLAD_API_PTR *)(GLuint))chimera_gl_lookup("glIsProgram");
 	const bool stale = state_of(kProgramOrShader, name) == kStale;
 	if (!real || !release(kProgramOrShader, name)) return;
 	/* Unlike a buffer or a texture, a program or shader name the driver does not
 	 * know is an error (GL_INVALID_VALUE), and after a reopen none of the old
-	 * ones exist. Only a stale name is asked about; this generation's are real. */
-	if (stale && is && !is(name)) return;
+	 * ones exist. Chimera's empty stand-in for a restored shader name in a fresh
+	 * context is a program, so glIsProgram knows it even when glIsShader does
+	 * not; Chimera frees the stand-in whichever delete call names it. */
+	if (stale && isShader && !isShader(name) && (!isProgram || !isProgram(name))) return;
 	real(name);
 }
 

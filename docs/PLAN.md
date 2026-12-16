@@ -1473,3 +1473,44 @@ the three loads.
 **Not proved.** No real card: llvmpipe only. Windows, macOS and aarch64 were
 not run. No real Flash game, only the test movies. A Chimera older than
 2026-12-08 was not tried with this package.
+
+## Stale shader stand-in deletion and live-name GL bridge regeneration (2026-12-16)
+
+Built against miniBox `c655054` and Chimera `fc46f70d` (PR #845), whose
+bridge writes live OpenGL name bitsets in guest memory and returns deleted
+names up to each kind's mark. Two updates complete this for Ruffle:
+
+- `waterbox/gl-map.cpp`: `chimera_glDeleteShader` previously skipped
+  sending stale names to the driver whenever `glIsShader(name)` returned
+  false. Because Chimera's empty stand-in for a restored shader name in a
+  fresh context is a program, `glIsProgram(name)` returns true while
+  `glIsShader(name)` returns false; `chimera_glDeleteShader` now forwards
+  stale names that satisfy either `glIsShader` or `glIsProgram` so Chimera
+  frees the stand-in program and unmarked shader bit.
+- `waterbox/generated/gl-bridge-guest.cpp`: regenerated from miniBox
+  `c655054`'s `gen-gl-bridge.py` to emit `ChimeraGlNameMarksLive` and
+  `chimera_gl_unmark*` tracking across delete calls (so dropped buffers,
+  textures, and shaders are reclaimed instead of pushing high-water marks up
+  across loads).
+
+**Tested** on Linux x86-64 against Chimera `fc46f70d` (plus measurement
+patch) and miniBox `c655054`:
+
+- **NVIDIA GeForce GTX 1060 6GB, 100 chained savestate loads (30 drawn
+  frames each) after frame 300 on two SWF movies (`opengl-hw`):** all seven
+  active OpenGL name kinds stayed flat across loads (movie 1: `texture`
+  160->6 and `buffer` 1127->76 from load 1 to 2, then flat at `texture=6`,
+  `buffer=76`, `framebuffer=2`, `renderbuffer=2`, `sampler=24`,
+  `vertexarray=1`, `program=43` through load 100, `reserveNames` mean
+  0.060 ms / max 0.071 ms; movie 2: `texture` 135->11, `buffer` 3019->155,
+  `program=43`, flat from load 50 to 100, `reserveNames` mean 0.063 ms /
+  max 0.077 ms).
+- **Pixel check (movie 1, post-load settle probe):** 0.00% of pixels
+  differed across 20 drawn frames after load, and frames 1..4 matched the
+  prior published package bit-for-bit.
+- **Test scripts:** `test-packages` passed all 28 checks (0 failed);
+  `tests/run-frontend.sh` passed 9 ok, 0 failed.
+
+**Not proved.** The full `waterbox/run-gate.sh` script was not run locally
+(GitHub Actions CI runs it on push); Windows, macOS, and aarch64 were not
+run locally.

@@ -50,15 +50,114 @@ static void *chimera_gl_shadow_new(uint64_t size)
 	*(uint64_t *)base = need;
 	return (char *)base + 64;
 }
-/* The highest name of each kind the driver has handed this guest
- * (GL_OP_NAME_MARKS): guest memory, so every state holds it, and the host
- * reads it after a load to keep those numbers from new objects. */
-static struct ChimeraGlNameMarks g_name_marks = { CHIMERA_GL_NAME_MARKS_MAGIC, CHIMERA_GL_NAME_MARKS_KEPT, { 0 } };
+/* The highest name and live-name bitset of each kind the driver has handed
+ * this guest (GL_OP_NAME_MARKS): guest memory, so every state holds it, and
+ * the host reads it after a load to keep only live numbers from new objects. */
+#define CHIMERA_GL_LIVE_MAX_NAME (1u << 21)
+static struct ChimeraGlNameMarksLive g_name_marks = {
+	{ CHIMERA_GL_NAME_MARKS_MAGIC, CHIMERA_GL_NAME_MARKS_KEPT, { 0 } },
+	CHIMERA_GL_NAME_LIVE_MAGIC, CHIMERA_GL_NAME_KINDS, { 0 }, { 0 }
+};
+
+static unsigned chimera_gl_highest_bit(uint64_t w)
+{
+#if defined(__GNUC__) || defined(__clang__)
+	return 63u - (unsigned)__builtin_clzll(w);
+#else
+	unsigned b = 63u;
+	while ((w & (1ull << b)) == 0) b--;
+	return b;
+#endif
+}
+
+static void chimera_gl_shrink_high(unsigned kind)
+{
+	if (kind >= CHIMERA_GL_NAME_KINDS) return;
+	if (g_name_marks.marks.high[kind] >= CHIMERA_GL_LIVE_MAX_NAME) return;
+	uint64_t *bits = (uint64_t *)(uintptr_t)g_name_marks.bits[kind];
+	uint32_t words = g_name_marks.words[kind];
+	while (words > 0)
+	{
+		uint64_t w = bits[--words];
+		if (w != 0)
+		{
+			g_name_marks.marks.high[kind] = (words << 6) + chimera_gl_highest_bit(w);
+			return;
+		}
+	}
+	g_name_marks.marks.high[kind] = 0;
+}
+
+static void chimera_gl_mark_one(unsigned kind, GLuint name)
+{
+	if (name == 0 || kind >= CHIMERA_GL_NAME_MARKS_KEPT) return;
+	if (name > g_name_marks.marks.high[kind]) g_name_marks.marks.high[kind] = name;
+	if (kind >= CHIMERA_GL_NAME_KINDS || name >= CHIMERA_GL_LIVE_MAX_NAME) return;
+	const uint32_t word = name >> 6;
+	const uint32_t has = g_name_marks.words[kind];
+	if (word >= has)
+	{
+		uint32_t want = has ? has * 2u : 8u;
+		while (want <= word) want *= 2u;
+		uint64_t *grown = (uint64_t *)std::realloc((void *)(uintptr_t)g_name_marks.bits[kind], (size_t)want * sizeof(uint64_t));
+		if (grown == nullptr) return;
+		std::memset(grown + has, 0, (size_t)(want - has) * sizeof(uint64_t));
+		g_name_marks.bits[kind] = (uint64_t)(uintptr_t)grown;
+		g_name_marks.words[kind] = want;
+	}
+	((uint64_t *)(uintptr_t)g_name_marks.bits[kind])[word] |= (1ull << (name & 63u));
+}
+
 static void chimera_gl_mark(unsigned kind, const GLuint *names, GLsizei n)
 {
-	if (names == nullptr || kind >= CHIMERA_GL_NAME_MARKS_KEPT) return;
+	if (names == nullptr || n <= 0 || kind >= CHIMERA_GL_NAME_MARKS_KEPT) return;
 	for (GLsizei i = 0; i < n; i++)
-		if (names[i] > g_name_marks.high[kind]) g_name_marks.high[kind] = names[i];
+		chimera_gl_mark_one(kind, names[i]);
+}
+
+static void chimera_gl_mark_range(unsigned kind, GLuint first, GLsizei range)
+{
+	if (first == 0 || range <= 0 || kind >= CHIMERA_GL_NAME_KINDS) return;
+	const GLsizei count = range > (1 << 20) ? (1 << 20) : range;
+	for (GLsizei i = 0; i < count && (uint64_t)first + (uint64_t)i <= 0xFFFFFFFFull; i++)
+		chimera_gl_mark_one(kind, first + (GLuint)i);
+}
+
+static bool chimera_gl_clear_bit(unsigned kind, GLuint name)
+{
+	if (name == 0 || kind >= CHIMERA_GL_NAME_KINDS) return false;
+	const uint32_t word = name >> 6;
+	if (word < g_name_marks.words[kind])
+	{
+		uint64_t *bits = (uint64_t *)(uintptr_t)g_name_marks.bits[kind];
+		bits[word] &= ~(1ull << (name & 63u));
+	}
+	return name == g_name_marks.marks.high[kind];
+}
+
+static void chimera_gl_unmark_one(unsigned kind, GLuint name)
+{
+	if (chimera_gl_clear_bit(kind, name))
+		chimera_gl_shrink_high(kind);
+}
+
+static void chimera_gl_unmark(unsigned kind, const GLuint *names, GLsizei n)
+{
+	if (names == nullptr || n <= 0 || kind >= CHIMERA_GL_NAME_KINDS) return;
+	bool shrink = false;
+	for (GLsizei i = 0; i < n; i++)
+		if (chimera_gl_clear_bit(kind, names[i])) shrink = true;
+	if (shrink) chimera_gl_shrink_high(kind);
+}
+
+static void chimera_gl_unmark_range(unsigned kind, GLuint first, GLsizei range)
+{
+	if (first == 0 || range <= 0 || kind >= CHIMERA_GL_NAME_KINDS) return;
+	const GLsizei count = range > (1 << 20) ? (1 << 20) : range;
+	bool shrink = false;
+	for (GLsizei i = 0; i < count && (uint64_t)first + (uint64_t)i <= 0xFFFFFFFFull; i++)
+		if (chimera_gl_clear_bit(kind, first + (GLuint)i)) shrink = true;
+	if (shrink) chimera_gl_shrink_high(kind);
 }
 
 static void chimera_gl_shadow_free(void *p)
@@ -636,6 +735,7 @@ static void GLAD_API_PTR w_glDeleteBuffers(GLsizei n, const GLuint * buffers)
 	chimera_a.n = n;
 	chimera_a.buffers = buffers;
 	g_bridge(CHIMERA_GL_OP_glDeleteBuffers, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_unmark(CHIMERA_GL_NAME_BUFFER, buffers, n);
 }
 
 static void GLAD_API_PTR w_glDeleteFramebuffers(GLsizei n, const GLuint * framebuffers)
@@ -644,6 +744,7 @@ static void GLAD_API_PTR w_glDeleteFramebuffers(GLsizei n, const GLuint * frameb
 	chimera_a.n = n;
 	chimera_a.framebuffers = framebuffers;
 	g_bridge(CHIMERA_GL_OP_glDeleteFramebuffers, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_unmark(CHIMERA_GL_NAME_FRAMEBUFFER, framebuffers, n);
 }
 
 static void GLAD_API_PTR w_glDeleteProgram(GLuint program)
@@ -651,6 +752,7 @@ static void GLAD_API_PTR w_glDeleteProgram(GLuint program)
 	struct ChimeraGlArgs_glDeleteProgram chimera_a;
 	chimera_a.program = program;
 	g_bridge(CHIMERA_GL_OP_glDeleteProgram, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_unmark_one(CHIMERA_GL_NAME_PROGRAM, program);
 }
 
 static void GLAD_API_PTR w_glDeleteQueries(GLsizei n, const GLuint * ids)
@@ -659,6 +761,7 @@ static void GLAD_API_PTR w_glDeleteQueries(GLsizei n, const GLuint * ids)
 	chimera_a.n = n;
 	chimera_a.ids = ids;
 	g_bridge(CHIMERA_GL_OP_glDeleteQueries, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_unmark(CHIMERA_GL_NAME_QUERY, ids, n);
 }
 
 static void GLAD_API_PTR w_glDeleteRenderbuffers(GLsizei n, const GLuint * renderbuffers)
@@ -667,6 +770,7 @@ static void GLAD_API_PTR w_glDeleteRenderbuffers(GLsizei n, const GLuint * rende
 	chimera_a.n = n;
 	chimera_a.renderbuffers = renderbuffers;
 	g_bridge(CHIMERA_GL_OP_glDeleteRenderbuffers, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_unmark(CHIMERA_GL_NAME_RENDERBUFFER, renderbuffers, n);
 }
 
 static void GLAD_API_PTR w_glDeleteSamplers(GLsizei count, const GLuint * samplers)
@@ -675,6 +779,7 @@ static void GLAD_API_PTR w_glDeleteSamplers(GLsizei count, const GLuint * sample
 	chimera_a.count = count;
 	chimera_a.samplers = samplers;
 	g_bridge(CHIMERA_GL_OP_glDeleteSamplers, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_unmark(CHIMERA_GL_NAME_SAMPLER, samplers, count);
 }
 
 static void GLAD_API_PTR w_glDeleteShader(GLuint shader)
@@ -682,6 +787,7 @@ static void GLAD_API_PTR w_glDeleteShader(GLuint shader)
 	struct ChimeraGlArgs_glDeleteShader chimera_a;
 	chimera_a.shader = shader;
 	g_bridge(CHIMERA_GL_OP_glDeleteShader, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_unmark_one(CHIMERA_GL_NAME_PROGRAM, shader);
 }
 
 static void GLAD_API_PTR w_glDeleteSync(GLsync sync)
@@ -697,6 +803,7 @@ static void GLAD_API_PTR w_glDeleteTextures(GLsizei n, const GLuint * textures)
 	chimera_a.n = n;
 	chimera_a.textures = textures;
 	g_bridge(CHIMERA_GL_OP_glDeleteTextures, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_unmark(CHIMERA_GL_NAME_TEXTURE, textures, n);
 }
 
 static void GLAD_API_PTR w_glDeleteVertexArrays(GLsizei n, const GLuint * arrays)
@@ -705,6 +812,7 @@ static void GLAD_API_PTR w_glDeleteVertexArrays(GLsizei n, const GLuint * arrays
 	chimera_a.n = n;
 	chimera_a.arrays = arrays;
 	g_bridge(CHIMERA_GL_OP_glDeleteVertexArrays, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_unmark(CHIMERA_GL_NAME_VERTEX_ARRAY, arrays, n);
 }
 
 static void GLAD_API_PTR w_glDepthFunc(GLenum func)
@@ -5545,6 +5653,7 @@ static void GLAD_API_PTR w_glDeleteProgramPipelines(GLsizei n, const GLuint * pi
 	chimera_a.n = n;
 	chimera_a.pipelines = pipelines;
 	g_bridge(CHIMERA_GL_OP_glDeleteProgramPipelines, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_unmark(CHIMERA_GL_NAME_PIPELINE, pipelines, n);
 }
 
 static void GLAD_API_PTR w_glDeleteQueriesEXT(GLsizei n, const GLuint * ids)
@@ -5553,6 +5662,7 @@ static void GLAD_API_PTR w_glDeleteQueriesEXT(GLsizei n, const GLuint * ids)
 	chimera_a.n = n;
 	chimera_a.ids = ids;
 	g_bridge(CHIMERA_GL_OP_glDeleteQueriesEXT, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_unmark(CHIMERA_GL_NAME_QUERY, ids, n);
 }
 
 static void GLAD_API_PTR w_glDeleteTransformFeedbacks(GLsizei n, const GLuint * ids)
@@ -5561,6 +5671,7 @@ static void GLAD_API_PTR w_glDeleteTransformFeedbacks(GLsizei n, const GLuint * 
 	chimera_a.n = n;
 	chimera_a.ids = ids;
 	g_bridge(CHIMERA_GL_OP_glDeleteTransformFeedbacks, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_unmark(CHIMERA_GL_NAME_TRANSFORM_FEEDBACK, ids, n);
 }
 
 static void GLAD_API_PTR w_glDeleteVertexArraysAPPLE(GLsizei n, const GLuint * arrays)
@@ -5569,6 +5680,7 @@ static void GLAD_API_PTR w_glDeleteVertexArraysAPPLE(GLsizei n, const GLuint * a
 	chimera_a.n = n;
 	chimera_a.arrays = arrays;
 	g_bridge(CHIMERA_GL_OP_glDeleteVertexArraysAPPLE, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_unmark(CHIMERA_GL_NAME_VERTEX_ARRAY, arrays, n);
 }
 
 static void GLAD_API_PTR w_glDeleteVertexArraysOES(GLsizei n, const GLuint * arrays)
@@ -5577,6 +5689,7 @@ static void GLAD_API_PTR w_glDeleteVertexArraysOES(GLsizei n, const GLuint * arr
 	chimera_a.n = n;
 	chimera_a.arrays = arrays;
 	g_bridge(CHIMERA_GL_OP_glDeleteVertexArraysOES, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_unmark(CHIMERA_GL_NAME_VERTEX_ARRAY, arrays, n);
 }
 
 static void GLAD_API_PTR w_glDisableIndexedEXT(GLenum target, GLuint index)
@@ -5692,6 +5805,7 @@ static void GLAD_API_PTR w_glGenQueriesEXT(GLsizei n, GLuint * ids)
 	chimera_a.n = n;
 	chimera_a.ids = ids;
 	g_bridge(CHIMERA_GL_OP_glGenQueriesEXT, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_mark(CHIMERA_GL_NAME_QUERY, ids, n);
 }
 
 static void GLAD_API_PTR w_glGenTransformFeedbacks(GLsizei n, GLuint * ids)
@@ -5709,6 +5823,7 @@ static void GLAD_API_PTR w_glGenVertexArraysAPPLE(GLsizei n, GLuint * arrays)
 	chimera_a.n = n;
 	chimera_a.arrays = arrays;
 	g_bridge(CHIMERA_GL_OP_glGenVertexArraysAPPLE, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_mark(CHIMERA_GL_NAME_VERTEX_ARRAY, arrays, n);
 }
 
 static void GLAD_API_PTR w_glGenVertexArraysOES(GLsizei n, GLuint * arrays)
@@ -5717,6 +5832,7 @@ static void GLAD_API_PTR w_glGenVertexArraysOES(GLsizei n, GLuint * arrays)
 	chimera_a.n = n;
 	chimera_a.arrays = arrays;
 	g_bridge(CHIMERA_GL_OP_glGenVertexArraysOES, (uint64_t)(uintptr_t)&chimera_a, 0, 0, 0, 0);
+	chimera_gl_mark(CHIMERA_GL_NAME_VERTEX_ARRAY, arrays, n);
 }
 
 static void GLAD_API_PTR w_glGetActiveSubroutineName(GLuint program, GLenum shadertype, GLuint index, GLsizei bufSize, GLsizei * length, GLchar * name)
